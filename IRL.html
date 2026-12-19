@@ -10,10 +10,38 @@
   <style>
     :root { --bg: #0f0f11; --panel: #1a1a1f; --accent: #ff3b30; --ok: #34c759; --text: #f2f2f7; }
     * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, sans-serif; }
-    body { margin: 0; background: var(--bg); color: var(--text); display: flex; flex-direction: column; height: 100dvh; overflow: hidden; }
-    video { width: 100%; flex: 1; object-fit: cover; background: #000; transition: transform 0.15s ease; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      display: flex;
+      flex-direction: column;
+      height: 100dvh;
+      min-height: 0;
+      overflow: hidden;
+    }
+    video {
+      width: 100%;
+      flex: 1 1 auto;
+      min-height: 140px;
+      max-height: 52dvh;
+      object-fit: cover;
+      background: #000;
+      transition: transform 0.15s ease;
+    }
     video.mirrored { transform: scaleX(-1); }
-    .controls { background: var(--panel); padding: 14px; display: flex; flex-direction: column; gap: 10px; border-top: 1px solid #2c2c35; }
+    .controls {
+      background: var(--panel);
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      border-top: 1px solid #2c2c35;
+      overflow-y: auto;
+      max-height: 48dvh;
+      -webkit-overflow-scrolling: touch;
+      flex-shrink: 0;
+    }
     .row { display: flex; gap: 8px; }
     input, select, button { font-size: 15px; border-radius: 10px; border: 1px solid #3a3a45; background: #26262e; color: var(--text); padding: 10px 12px; }
     input, select { flex: 1; min-width: 0; }
