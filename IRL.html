@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <title>OBS Cam</title>
@@ -36,7 +37,7 @@
       <span id="resText">—</span>
     </div>
 
-    <input id="whipUrl" type="url" placeholder="http://192.168.1.X:8889/cam/whip" value="">
+    <input id="whipUrl" type="url" placeholder="http://192.168.1.112:8889/cam/whip" value="">
 
     <div class="row">
       <select id="videoSelect" title="Kamera">
@@ -100,6 +101,22 @@
     function setStatus(text, state = '') {
       statusText.textContent = text;
       dot.className = 'dot' + (state ? ' ' + state : '');
+    }
+
+    async function enableScreenLock() {
+      if ('wakeLock' in navigator && !wakeLock) {
+        try {
+          wakeLock = await navigator.wakeLock.request('screen');
+          wakeLock.addEventListener('release', () => { wakeLock = null; });
+        } catch (_) {}
+      }
+    }
+
+    async function releaseScreenLock() {
+      if (wakeLock) {
+        try { await wakeLock.release(); } catch (_) {}
+        wakeLock = null;
+      }
     }
 
     function updateMirrorPreview() {
@@ -183,4 +200,169 @@
         : { facingMode: { ideal: facingMode }, width: { ideal: w }, height: { ideal: h }, frameRate: { ideal: fps, max: fps } };
 
       const audioConstraint = selectedAudioId
-        ? { deviceId: { exact: selectedAudioId }, echoCancellation: false
+        ? { deviceId: { exact: selectedAudioId }, echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+        : { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
+
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: videoConstraint,
+          audio: audioConstraint
+        });
+
+        preview.srcObject = stream;
+        await enableScreenLock();
+        await refreshDevices();
+        updateMirrorPreview();
+
+        const vt = stream.getVideoTracks()[0];
+        const at = stream.getAudioTracks()[0];
+        if (at) at.enabled = audioEnabled;
+
+        const s = vt ? vt.getSettings() : {};
+        const audioLabel = at?.label ? ` · ${at.label.slice(0, 24)}` : '';
+        resText.textContent = `${s.width || '?'}×${s.height || '?'} @ ${Math.round(s.frameRate || fps)}${audioLabel}`;
+
+        if (pc) {
+          const vSender = pc.getSenders().find(sd => sd.track?.kind === 'video');
+          const aSender = pc.getSenders().find(sd => sd.track?.kind === 'audio');
+          if (vSender && vt) await vSender.replaceTrack(vt);
+          if (aSender && at) await aSender.replaceTrack(at);
+          await applyVideoSenderLimits(pc);
+        }
+
+        setStatus(isStreaming ? 'Vysílám živě' : 'Náhled aktivní', isStreaming ? 'live' : '');
+      } catch (err) {
+        setStatus('Chyba vstupu: ' + err.message, 'err');
+      }
+    }
+
+    async function cleanupConnection() {
+      if (pc) {
+        pc.onconnectionstatechange = null;
+        pc.close();
+        pc = null;
+      }
+      await releaseScreenLock();
+    }
+
+    async function startStream() {
+      if (isStartingStream) return;
+      const url = whipUrlInput.value.trim();
+      if (!url) {
+        setStatus('Zadej WHIP URL serveru', 'err');
+        return;
+      }
+      if (!stream) {
+        await startCamera();
+        if (!stream) return;
+      }
+
+      isStartingStream = true;
+      startBtn.disabled = true;
+
+      try {
+        await enableScreenLock();
+        setStatus('Připojuji...', '');
+        await cleanupConnection();
+
+        pc = new RTCPeerConnection({ iceServers: [] });
+
+        stream.getTracks().forEach(track => {
+          if (track.kind === 'audio') track.enabled = audioEnabled;
+          pc.addTrack(track, stream);
+        });
+
+        await applyVideoSenderLimits(pc);
+
+        pc.onconnectionstatechange = () => {
+          if (!pc) return;
+          if (pc.connectionState === 'connected') {
+            setStatus('Vysílám živě', 'live');
+          } else if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
+            setStatus('Odpojeno (' + pc.connectionState + ')', 'err');
+          }
+        };
+
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        await waitForIceGathering(pc);
+
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/sdp' },
+          body: pc.localDescription.sdp
+        });
+
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const answerSdp = await res.text();
+        await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
+
+        isStreaming = true;
+        startBtn.textContent = 'Zastavit stream';
+        startBtn.className = 'streaming';
+        setStatus('Vysílám živě', 'live');
+      } catch (err) {
+        await cleanupConnection();
+        isStreaming = false;
+        startBtn.textContent = 'Spustit stream';
+        startBtn.className = 'primary';
+        setStatus('Chyba připojení: ' + err.message, 'err');
+      } finally {
+        isStartingStream = false;
+        startBtn.disabled = false;
+      }
+    }
+
+    async function stopStream() {
+      await cleanupConnection();
+      isStreaming = false;
+      startBtn.textContent = 'Spustit stream';
+      startBtn.className = 'primary';
+      setStatus('Zastaveno', '');
+    }
+
+    flipBtn.addEventListener('click', () => {
+      videoSelect.value = '';
+      localStorage.removeItem(STORAGE_KEYS.videoId);
+      facingMode = facingMode === 'environment' ? 'user' : 'environment';
+      startCamera();
+    });
+
+    videoSelect.addEventListener('change', () => {
+      if (videoSelect.value) localStorage.setItem(STORAGE_KEYS.videoId, videoSelect.value);
+      else localStorage.removeItem(STORAGE_KEYS.videoId);
+      startCamera();
+    });
+
+    audioSelect.addEventListener('change', () => {
+      if (audioSelect.value) localStorage.setItem(STORAGE_KEYS.audioId, audioSelect.value);
+      else localStorage.removeItem(STORAGE_KEYS.audioId);
+      startCamera();
+    });
+
+    refreshDevicesBtn.addEventListener('click', refreshDevices);
+
+    muteBtn.addEventListener('click', () => {
+      audioEnabled = !audioEnabled;
+      muteBtn.textContent = audioEnabled ? 'Zvuk: ZAP' : 'Zvuk: VYP';
+      if (stream) stream.getAudioTracks().forEach(t => { t.enabled = audioEnabled; });
+    });
+
+    resSelect.addEventListener('change', startCamera);
+
+    startBtn.addEventListener('click', () => {
+      if (isStreaming) stopStream();
+      else startStream();
+    });
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible' && (stream || isStreaming)) {
+        enableScreenLock();
+      }
+    });
+
+    navigator.mediaDevices?.addEventListener?.('devicechange', refreshDevices);
+    startCamera();
+  </script>
+</body>
+</html>
