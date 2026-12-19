@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="cs">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>OBS Cam</title>
+  <style>
+    :root { --bg: #0f0f11; --panel: #1a1a1f; --accent: #ff3b30; --ok: #34c759; --text: #f2f2f7; }
+    * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, sans-serif; }
+    body { margin: 0; background: var(--bg); color: var(--text); display: flex; flex-direction: column; height: 100dvh; overflow: hidden; }
+    video { width: 100%; flex: 1; object-fit: cover; background: #000; transition: transform 0.15s ease; }
+    video.mirrored { transform: scaleX(-1); }
+    .controls { background: var(--panel); padding: 14px; display: flex; flex-direction: column; gap: 10px; border-top: 1px solid #2c2c35; }
+    .row { display: flex; gap: 8px; }
+    input, select, button { font-size: 15px; border-radius: 10px; border: 1px solid #3a3a45; background: #26262e; color: var(--text); padding: 10px 12px; }
+    input, select { flex: 1; min-width: 0; }
+    button { font-weight: 600; cursor: pointer; }
+    button.primary { background: var(--accent); border-color: var(--accent); flex: 1; }
+    button.streaming { background: #3a3a45; border-color: #ff3b30; color: #ff3b30; flex: 1; }
+    button.compact { flex: 0 0 auto; }
+    .status { font-size: 12px; opacity: 0.85; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: #8e8e93; display: inline-block; margin-right: 6px; }
+    .dot.live { background: var(--ok); }
+    .dot.err { background: var(--accent); }
+  </style>
+</head>
+<body>
+
+  <video id="preview" autoplay playsinline muted></video>
+
+  <div class="controls">
+    <div class="status">
+      <span><span id="dot" class="dot"></span><span id="statusText">Připraveno</span></span>
+      <span id="resText">—</span>
+    </div>
+
+    <input id="whipUrl" type="url" placeholder="http://192.168.1.X:8889/cam/whip" value="">
+
+    <div class="row">
+      <select id="videoSelect" title="Kamera">
+        <option value="">Kamera (auto)</option>
+      </select>
+      <button id="flipBtn" class="compact" type="button">Otočit</button>
+    </div>
+
+    <div class="row">
+      <select id="audioSelect" title="Mikrofon">
+        <option value="">Mikrofon (výchozí)</option>
+      </select>
+      <button id="refreshDevicesBtn" class="compact" type="button">Načíst vstupy</button>
+    </div>
+
+    <div class="row">
+      <select id="resSelect" title="Profil">
+        <option value="1920x1080x30" selected>1080p @ 30fps (doporučeno)</option>
+        <option value="1280x720x60">720p @ 60fps</option>
+        <option value="1280x720x30">720p @ 30fps</option>
+      </select>
+      <button id="muteBtn" class="compact" type="button">Zvuk: ZAP</button>
+    </div>
+
+    <button id="startBtn" class="primary" type="button">Spustit stream</button>
+  </div>
+
+  <script>
+    const preview = document.getElementById('preview');
+    const whipUrlInput = document.getElementById('whipUrl');
+    const videoSelect = document.getElementById('videoSelect');
+    const audioSelect = document.getElementById('audioSelect');
+    const refreshDevicesBtn = document.getElementById('refreshDevicesBtn');
+    const resSelect = document.getElementById('resSelect');
+    const flipBtn = document.getElementById('flipBtn');
+    const muteBtn = document.getElementById('muteBtn');
+    const startBtn = document.getElementById('startBtn');
+    const statusText = document.getElementById('statusText');
+    const resText = document.getElementById('resText');
+    const dot = document.getElementById('dot');
+
+    let stream = null;
+    let pc = null;
+    let facingMode = 'environment';
+    let audioEnabled = true;
+    let isStreaming = false;
+    let wakeLock = null;
+    let isStartingStream = false;
+
+    const STORAGE_KEYS = {
+      whipUrl: 'obs_whip_url',
+      audioId: 'obs_audio_device_id',
+      videoId: 'obs_video_device_id'
+    };
+
+    whipUrlInput.value = localStorage.getItem(STORAGE_KEYS.whipUrl) || '';
+    whipUrlInput.addEventListener('change', () => {
+      localStorage.setItem(STORAGE_KEYS.whipUrl, whipUrlInput.value.trim());
+    });
+
+    function setStatus(text, state = '') {
+      statusText.textContent = text;
+      dot.className = 'dot' + (state ? ' ' + state : '');
+    }
+
+    function updateMirrorPreview() {
+      const label = (videoSelect.selectedOptions[0]?.textContent || '').toLowerCase();
+      const isFront = !videoSelect.value
+        ? facingMode === 'user'
+        : (label.includes('front') || label.includes('přední') || label.includes('user'));
+      preview.classList.toggle('mirrored', isFront);
+    }
+
+    function fillSelect(select, devices, fallbackLabel, preferredId) {
+      const currentVal = select.value || preferredId || '';
+      select.innerHTML = `<option value="">${fallbackLabel}</option>`;
+      devices.forEach((d, idx) => {
+        const opt = document.createElement('option');
+        opt.value = d.deviceId;
+        opt.textContent = d.label || `${fallbackLabel} #${idx + 1}`;
+        select.appendChild(opt);
+      });
+      if (currentVal && [...select.options].some(o => o.value === currentVal)) {
+        select.value = currentVal;
+      }
+    }
+
+    async function refreshDevices() {
+      if (!navigator.mediaDevices?.enumerateDevices) return;
+      try {
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        const videos = devices.filter(d => d.kind === 'videoinput');
+        const audios = devices.filter(d => d.kind === 'audioinput');
+        fillSelect(videoSelect, videos, 'Kamera (auto)', localStorage.getItem(STORAGE_KEYS.videoId) || '');
+        fillSelect(audioSelect, audios, 'Mikrofon (výchozí)', localStorage.getItem(STORAGE_KEYS.audioId) || '');
+        updateMirrorPreview();
+      } catch (_) {}
+    }
+
+    async function applyVideoSenderLimits(peerConnection) {
+      const [w, h, fps] = resSelect.value.split('x').map(Number);
+      const maxBitrate = (w >= 1920 && h >= 1080) ? 8_000_000 : 4_500_000;
+      const videoSender = peerConnection.getSenders().find(s => s.track?.kind === 'video');
+      if (!videoSender?.getParameters || !videoSender?.setParameters) return;
+
+      try {
+        const params = videoSender.getParameters();
+        params.degradationPreference = 'maintain-resolution';
+        params.encodings = [{
+          maxBitrate,
+          maxFramerate: fps
+        }];
+        await videoSender.setParameters(params);
+      } catch (_) {}
+    }
+
+    async function waitForIceGathering(peerConnection, timeoutMs = 1500) {
+      if (peerConnection.iceGatheringState === 'complete') return;
+      await new Promise(resolve => {
+        const timer = setTimeout(resolve, timeoutMs);
+        const onStateChange = () => {
+          if (peerConnection.iceGatheringState === 'complete') {
+            clearTimeout(timer);
+            peerConnection.removeEventListener('icegatheringstatechange', onStateChange);
+            resolve();
+          }
+        };
+        peerConnection.addEventListener('icegatheringstatechange', onStateChange);
+      });
+    }
+
+    async function startCamera() {
+      if (stream) {
+        stream.getTracks().forEach(t => t.stop());
+        stream = null;
+      }
+
+      const [w, h, fps] = resSelect.value.split('x').map(Number);
+      const selectedVideoId = videoSelect.value;
+      const selectedAudioId = audioSelect.value;
+
+      const videoConstraint = selectedVideoId
+        ? { deviceId: { exact: selectedVideoId }, width: { ideal: w }, height: { ideal: h }, frameRate: { ideal: fps, max: fps } }
+        : { facingMode: { ideal: facingMode }, width: { ideal: w }, height: { ideal: h }, frameRate: { ideal: fps, max: fps } };
+
+      const audioConstraint = selectedAudioId
+        ? { deviceId: { exact: selectedAudioId }, echoCancellation: false
